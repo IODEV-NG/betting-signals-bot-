@@ -41,6 +41,7 @@ Fill in `.env`:
 | `TELEGRAM_CHAT_ID` | Channel the bot posts to (the bot must be an admin) |
 | `COMPETITIONS` | `PL` Premier League, `PD` La Liga, `SA` Serie A |
 | `SEASON` | Year the season started |
+| `SPORTY_URL`, `ONEXBET_URL` | Links for the SportyBet and 1xBet buttons under each pick. Defaults to their Nigerian home pages; empty hides a button |
 | `ODDS_REGION` | Optional bookmaker region, default `eu` |
 | `API_FOOTBALL_KEY` | Only for the first run of `backtest.py` |
 

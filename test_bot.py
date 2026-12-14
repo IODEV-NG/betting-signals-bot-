@@ -1,10 +1,12 @@
 """Offline tests with made-up data: python -m unittest"""
 import io
+import json
 import os
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 from urllib.error import URLError
+from urllib.parse import parse_qs
 
 import bot
 import model
@@ -176,6 +178,35 @@ class SendTests(unittest.TestCase):
     def test_no_retry_when_the_message_may_have_arrived(self):
         # a timeout while waiting for the reply: retrying could post it twice
         self.assertEqual(self.send(TimeoutError(), self.ok()), (False, 1))
+
+
+class ButtonTests(unittest.TestCase):
+    def sent_body(self, function, **env):
+        env = {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c", **env}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("bot.urlopen",
+                           return_value=io.BytesIO(b'{"ok": true}')) as urlopen:
+            function("hello")
+        return parse_qs(urlopen.call_args.kwargs["data"].decode())
+
+    def buttons(self, body):
+        return [(b["text"], b["url"])
+                for row in json.loads(body["reply_markup"][0])["inline_keyboard"]
+                for b in row]
+
+    def test_pick_has_a_button_for_each_site(self):
+        body = self.sent_body(bot.send_pick, SPORTY_URL="https://sporty.example",
+                              ONEXBET_URL="https://onex.example")
+        self.assertEqual(self.buttons(body), [("SportyBet", "https://sporty.example"),
+                                              ("1xBet", "https://onex.example")])
+
+    def test_empty_link_hides_that_button(self):
+        body = self.sent_body(bot.send_pick, SPORTY_URL="https://sporty.example",
+                              ONEXBET_URL="")
+        self.assertEqual(self.buttons(body), [("SportyBet", "https://sporty.example")])
+
+    def test_results_have_no_buttons(self):
+        self.assertNotIn("reply_markup", self.sent_body(bot.send))
 
 
 class OddsTests(unittest.TestCase):

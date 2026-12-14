@@ -28,6 +28,11 @@ STATUSES = {"SCHEDULED": "NS", "TIMED": "NS", "FINISHED": "FT",
 # words that say nothing about which club is meant
 CLUB_WORDS = {"fc", "cf", "afc", "ac", "as", "us", "ss", "ssc", "sc", "bc", "cd", "ud",
               "rc", "rcd", "sd", "ca", "club", "de", "del", "and", "calcio", "balompie"}
+# button text, setting that overrides the link (e.g. with an affiliate link), default
+BETTING_SITES = [
+    ("SportyBet", "SPORTY_URL", "https://www.sportybet.com/ng/"),
+    ("1xBet", "ONEXBET_URL", "https://1xbet.ng/"),
+]
 LABELS = {
     "Over 1.5": "Over 1.5 goals",
     "1X": "{home} win or draw",
@@ -234,14 +239,30 @@ def make_picks(db, odds, now):
     db.commit()
 
 
-def send(text):
+def betting_buttons():
+    """(text, url) for each site; a setting left empty hides its button."""
+    links = ((name, os.environ.get(setting, default))
+             for name, setting, default in BETTING_SITES)
+    return [(name, url) for name, url in links if url]
+
+
+def send_pick(text):
+    return send(text, betting_buttons())
+
+
+def send(text, buttons=()):
     """Returns True only if Telegram confirmed it received the message."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TELEGRAM_CHAT_ID")
     if not (token and chat):
-        print("[dry run]\n" + text + "\n")
+        links = "".join(f"\n[button] {name}: {url}" for name, url in buttons)
+        print("[dry run]\n" + text + links + "\n")
         return False
-    body = urlencode({"chat_id": chat, "text": text}).encode()
+    message = {"chat_id": chat, "text": text}
+    if buttons:
+        row = [{"text": name, "url": url} for name, url in buttons]
+        message["reply_markup"] = json.dumps({"inline_keyboard": [row]})
+    body = urlencode(message).encode()
     for attempt in (1, 2, 3):
         try:
             with urlopen(f"https://api.telegram.org/bot{token}/sendMessage",
@@ -262,7 +283,7 @@ def send(text):
     return False
 
 
-def post_picks(db, now, sender=send):
+def post_picks(db, now, sender=send_pick):
     rows = db.execute(
         "SELECT p.fixture_id, p.market, p.prob, p.odds, f.home, f.away, f.kickoff "
         "FROM picks p JOIN fixtures f ON f.id=p.fixture_id "
