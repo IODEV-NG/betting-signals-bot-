@@ -1,33 +1,44 @@
 """Football signals bot.  Usage: python bot.py check | picks | results
 
+Matches and results come from football-data.org, odds from The Odds API.
 Without TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, messages are only printed.
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import model
 
-API = "https://v3.football.api-sports.io"
+FOOTBALL_API = "https://api.football-data.org/v4"
+ODDS_API = "https://api.the-odds-api.com/v4"
 LAGOS = timezone(timedelta(hours=1))
-# "Home/Away" (12) is left out: in the backtest it did little better than chance
-DOUBLE_CHANCE = {"Home/Draw": "1X", "Draw/Away": "X2"}
+# football-data.org competition code -> The Odds API sport key
+SPORTS = {"PL": "soccer_epl", "PD": "soccer_spain_la_liga", "SA": "soccer_italy_serie_a"}
+# football-data.org statuses, shortened; anything else is stored as it is
+STATUSES = {"SCHEDULED": "NS", "TIMED": "NS", "FINISHED": "FT",
+            "POSTPONED": "PST", "CANCELLED": "CANC", "AWARDED": "AWD"}
+# words that say nothing about which club is meant
+CLUB_WORDS = {"fc", "cf", "afc", "ac", "as", "us", "ss", "ssc", "sc", "bc", "cd", "ud",
+              "rc", "rcd", "sd", "ca", "club", "de", "del", "and", "calcio", "balompie"}
 LABELS = {
     "Over 1.5": "Over 1.5 goals",
     "1X": "{home} win or draw",
     "X2": "{away} win or draw",
     "12": "Either team to win (no draw)",
 }
-VOID_STATUSES = {"PST", "CANC", "ABD", "AWD", "WO"}
+VOID_STATUSES = {"PST", "CANC", "AWD"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS fixtures(
-  id INTEGER PRIMARY KEY, league INTEGER, season INTEGER, kickoff INTEGER,
+  id INTEGER PRIMARY KEY, league TEXT, season INTEGER, kickoff INTEGER,
   status TEXT, home_id INTEGER, away_id INTEGER, home TEXT, away TEXT,
   home_goals INTEGER, away_goals INTEGER);
 CREATE TABLE IF NOT EXISTS picks(
@@ -51,64 +62,149 @@ def connect(path="signals.db"):
     return db
 
 
-def api_get(path, **params):
-    """One API-Football request. Spaced out to respect the per-minute limit."""
-    req = Request(f"{API}/{path}?{urlencode(params)}",
-                  headers={"x-apisports-key": os.environ["API_FOOTBALL_KEY"]})
-    with urlopen(req, timeout=30) as resp:
-        data = json.load(resp)
+def get_json(url, headers=None):
+    try:
+        with urlopen(Request(url, headers=headers or {}), timeout=30) as resp:
+            return json.load(resp)
+    except HTTPError as error:  # keep the URL out of the message: it may hold a key
+        reason = error.read().decode(errors="replace")[:300]
+        host = url.split("/")[2]
+        raise RuntimeError(f"{host} returned {error.code}: {reason}") from None
+
+
+def football_get(path, **params):
+    """One football-data.org request, spaced out for the 10-a-minute limit."""
+    data = get_json(f"{FOOTBALL_API}/{path}?{urlencode(params)}",
+                    {"X-Auth-Token": os.environ["FOOTBALL_DATA_TOKEN"]})
     time.sleep(float(os.environ.get("API_DELAY", "7")))
-    if data.get("errors"):  # the API reports errors with HTTP 200
-        raise RuntimeError(f"API-Football: {data['errors']}")
     return data
 
 
-def leagues():
-    return [int(x) for x in os.environ.get("LEAGUES", "39,140,135").split(",")]
+def odds_get(path, **params):
+    """One request to The Odds API."""
+    params["apiKey"] = os.environ["ODDS_API_KEY"]
+    data = get_json(f"{ODDS_API}/{path}?{urlencode(params)}")
+    time.sleep(1)
+    return data
+
+
+def competitions():
+    codes = os.environ.get("COMPETITIONS", "PL,PD,SA").split(",")
+    unknown = [c for c in codes if c not in SPORTS]
+    if unknown:
+        sys.exit(f"Unknown competition {unknown[0]!r}. Choose from {', '.join(SPORTS)}.")
+    return codes
 
 
 def season():
     return int(os.environ.get("SEASON", "2026"))
 
 
-def sync_fixtures(db, get=api_get):
-    """One request per league fetches the whole season (history and upcoming)."""
-    for league in leagues():
-        for f in get("fixtures", league=league, season=season())["response"]:
-            fx, teams, score = f["fixture"], f["teams"], f["score"]["fulltime"]
+def iso(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def unix(text):
+    return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+
+
+def sync_fixtures(db, get=football_get):
+    """One request per competition fetches the whole season."""
+    for code in competitions():
+        data = get(f"competitions/{code}/matches", season=season())
+        for m in data["matches"]:
+            home, away, score = m["homeTeam"], m["awayTeam"], m["score"]["fullTime"]
+            if not (home.get("id") and away.get("id")):
+                continue  # teams not decided yet
             db.execute(
                 "INSERT OR REPLACE INTO fixtures VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (fx["id"], league, season(), fx["timestamp"], fx["status"]["short"],
-                 teams["home"]["id"], teams["away"]["id"],
-                 teams["home"]["name"], teams["away"]["name"],
-                 score["home"], score["away"]))
+                (m["id"], code, season(), unix(m["utcDate"]),
+                 STATUSES.get(m["status"], m["status"]), home["id"], away["id"],
+                 home["name"], away["name"], score["home"], score["away"]))
     db.commit()
 
 
-def parse_odds(bookmakers):
+def words(name):
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return {w for w in re.findall(r"[a-z]+", plain.lower()) if w not in CLUB_WORDS}
+
+
+def similarity(a, b):
+    """0 unless every word of the shorter name is found in the longer one.
+
+    A word also matches its longer form, e.g. "inter" and "internazionale".
+    """
+    a, b = sorted((words(a), words(b)), key=len)
+    same = lambda x, y: x == y or (min(len(x), len(y)) >= 4
+                                   and (x.startswith(y) or y.startswith(x)))
+    if not a or not all(any(same(x, y) for y in b) for x in a):
+        return 0
+    return len(a) / len(b)
+
+
+def find_fixture(db, code, event, now):
+    """The id of the upcoming fixture an odds event refers to, or None if unsure."""
+    start = unix(event["commence_time"])
+    rows = db.execute(
+        "SELECT id, home, away FROM fixtures WHERE league=? AND status='NS' "
+        "AND kickoff>? AND ABS(kickoff-?)<=7200", (code, now, start)).fetchall()
+    scored = []
+    for fid, home, away in rows:
+        h = similarity(home, event["home_team"])
+        a = similarity(away, event["away_team"])
+        if h and a:
+            scored.append((h + a, fid))
+    scored.sort(reverse=True)
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return scored[0][1]
+
+
+def parse_odds(event):
     """Take the first bookmaker quoting each market."""
+    home, away = words(event["home_team"]), words(event["away_team"])
     odds = {}
-    for bm in bookmakers:
-        for bet in bm["bets"]:
-            for v in bet["values"]:
-                if bet["name"] == "Goals Over/Under" and v["value"] == "Over 1.5":
-                    odds.setdefault("Over 1.5", float(v["odd"]))
-                elif bet["name"] == "Double Chance" and v["value"] in DOUBLE_CHANCE:
-                    odds.setdefault(DOUBLE_CHANCE[v["value"]], float(v["odd"]))
+    for bookmaker in event["bookmakers"]:
+        for market in bookmaker["markets"]:
+            for o in market["outcomes"]:
+                if (market["key"] == "alternate_totals" and o["name"] == "Over"
+                        and o.get("point") == 1.5):
+                    odds.setdefault("Over 1.5", float(o["price"]))
+                elif market["key"] == "double_chance":
+                    # "12" (either team) is left out: in the backtest it did
+                    # little better than chance
+                    named = words(o["name"])
+                    if "draw" in named and (home <= named) != (away <= named):
+                        odds.setdefault("1X" if home <= named else "X2",
+                                        float(o["price"]))
     return odds
 
 
-def fetch_odds(date, get=api_get):
+def event_odds(sport, event_id, get=odds_get):
+    return get(f"sports/{sport}/events/{event_id}/odds",
+               regions=os.environ.get("ODDS_REGION", "eu"),
+               markets="double_chance,alternate_totals", oddsFormat="decimal")
+
+
+def fetch_odds(db, date, now, get=odds_get):
+    """Odds for the day's matches (Lagos time), keyed by fixture id.
+
+    Listing events is free; each match's odds cost credits, so only matches
+    that are in the database are requested.
+    """
+    start = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=LAGOS).timestamp()
     found = {}
-    for league in leagues():
-        page = total = 1
-        while page <= total:
-            data = get("odds", league=league, season=season(), date=date,
-                       timezone="Africa/Lagos", page=page)
-            total = data["paging"]["total"]
-            for item in data["response"]:
-                found[item["fixture"]["id"]] = parse_odds(item["bookmakers"])
-            page += 1
+    for code in competitions():
+        sport = SPORTS[code]
+        for event in get(f"sports/{sport}/events", commenceTimeFrom=iso(start),
+                         commenceTimeTo=iso(start + 86399)):
+            fid = find_fixture(db, code, event, now)
+            if fid is None:
+                if unix(event["commence_time"]) > now:
+                    print(f"No matching fixture: {event['home_team']} "
+                          f"vs {event['away_team']}")
+                continue
+            found[fid] = parse_odds(event_odds(sport, event["id"], get))
     return found
 
 
@@ -165,7 +261,7 @@ def post_picks(db, now, sender=send):
         when = datetime.fromtimestamp(kickoff, LAGOS).strftime("%a %d %b, %I:%M %p")
         text = (f"⚽ {home} vs {away}\n{when}\n"
                 f"Pick: {LABELS[market].format(home=home, away=away)}\n"
-                f"Level: {model.level(prob)} ({prob:.0%} estimated)\n"
+                f"Level: {model.level(prob)} ({int(prob * 100 + 1e-9)}% estimated)\n"
                 f"Odds: {odds:.2f}\n\nNot guaranteed. 18+ only.")
         if sender(text):
             db.execute("UPDATE picks SET posted=1 WHERE fixture_id=?", (fid,))
@@ -199,23 +295,47 @@ def post_results(db, sender=send):
         print(f"Record: {won}/{total} won ({won / total:.0%})")
 
 
+def check():
+    """Show what both providers return. Uses at most 2 odds credits."""
+    code = competitions()[0]
+    db = connect(":memory:")
+    sync_fixtures(db)
+    for league, count, finished in db.execute(
+            "SELECT league, COUNT(*), SUM(status='FT') FROM fixtures GROUP BY league"):
+        print(f"{league}: {count} matches, {finished} finished")
+    now = time.time()
+    events = odds_get(f"sports/{SPORTS[code]}/events")
+    upcoming = [e for e in events if unix(e["commence_time"]) > now]
+    matched = [e for e in upcoming if find_fixture(db, code, e, now)]
+    print(f"{code}: {len(matched)} of {len(upcoming)} odds events matched to a fixture")
+    for e in upcoming:
+        if e not in matched:
+            print(f"  not matched: {e['home_team']} vs {e['away_team']}")
+    if not matched:
+        return
+    data = event_odds(SPORTS[code], matched[0]["id"])
+    print(f"Odds for {data['home_team']} vs {data['away_team']}:")
+    for market in ("double_chance", "alternate_totals"):
+        names = [f"{o['name']} {o.get('point') or ''}".strip()
+                 for b in data["bookmakers"] for m in b["markets"]
+                 if m["key"] == market for o in m["outcomes"]]
+        print(f"  {market}: {sorted(set(names)) or 'none returned'}")
+    print(f"  read by the bot as: {parse_odds(data)}")
+
+
 def main():
     load_env()
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command not in ("check", "picks", "results"):
         sys.exit(__doc__)
     today = datetime.now(LAGOS).strftime("%Y-%m-%d")
-    if command == "check":  # does this API plan give the data we need?
-        league = leagues()[0]
-        games = api_get("fixtures", league=league, season=season())["response"]
-        odds = api_get("odds", league=league, season=season())
-        print(f"League {league}: {len(games)} fixtures, "
-              f"{len(odds['response'])} odds entries on page 1")
+    if command == "check":  # do both providers give the data we need?
+        check()
         return
     db = connect()
     sync_fixtures(db)
     if command == "picks":
-        make_picks(db, fetch_odds(today), time.time())
+        make_picks(db, fetch_odds(db, today, time.time()), time.time())
         post_picks(db, time.time())
     else:
         post_results(db)

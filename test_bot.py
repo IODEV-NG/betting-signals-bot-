@@ -5,15 +5,24 @@ import unittest
 import bot
 import model
 
-os.environ["LEAGUES"] = "39"
+os.environ["COMPETITIONS"] = "PL"
+
+NOW = 1_800_000_000          # any fixed time
+KICKOFF = NOW + 3600
 
 
-def fixture(fid, home, away, goals=(None, None), status="FT", ts=1000):
+def iso(ts):
+    return bot.iso(ts)
+
+
+def fixture(fid, home, away, goals=(None, None), status="FINISHED", ts=NOW - 86400,
+            names=None):
+    home_name, away_name = names or (f"Team{home}", f"Team{away}")
     return {
-        "fixture": {"id": fid, "timestamp": ts, "status": {"short": status}},
-        "teams": {"home": {"id": home, "name": f"Team {home}"},
-                  "away": {"id": away, "name": f"Team {away}"}},
-        "score": {"fulltime": {"home": goals[0], "away": goals[1]}},
+        "id": fid, "utcDate": iso(ts), "status": status,
+        "homeTeam": {"id": home, "name": home_name},
+        "awayTeam": {"id": away, "name": away_name},
+        "score": {"fullTime": {"home": goals[0], "away": goals[1]}},
     }
 
 
@@ -21,6 +30,20 @@ def history():
     games = [fixture(i, 1, 3, (3, 1)) for i in range(1, 7)]
     games += [fixture(i, 4, 2, (2, 1)) for i in range(7, 13)]
     return games
+
+
+def load(games):
+    db = bot.connect(":memory:")
+    bot.sync_fixtures(db, get=lambda *a, **k: {"matches": games})
+    return db
+
+
+def outcome(name, price, point=None):
+    return {"name": name, "price": price, "point": point}
+
+
+def event(eid, home, away, ts=KICKOFF):
+    return {"id": eid, "commence_time": iso(ts), "home_team": home, "away_team": away}
 
 
 class ModelTests(unittest.TestCase):
@@ -60,75 +83,122 @@ class ModelTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
-    def test_pick_then_result_posted_once(self):
-        db = bot.connect(":memory:")
-        games = history() + [fixture(99, 1, 2, status="NS", ts=5000)]
-        bot.sync_fixtures(db, get=lambda *a, **k: {"response": games})
-        bot.make_picks(db, {99: {"Over 1.5": 1.25}}, now=2000)
-        sent = []
-        sender = lambda text: sent.append(text) or True
-        bot.post_picks(db, 2000, sender)
-        bot.post_picks(db, 2000, sender)
-        self.assertEqual(len(sent), 1)
-        self.assertIn("Over 1.5 goals", sent[0])
-
-        games[-1] = fixture(99, 1, 2, (2, 1), ts=5000)
-        bot.sync_fixtures(db, get=lambda *a, **k: {"response": games})
-        bot.post_results(db, sender)
-        bot.post_results(db, sender)
-        self.assertEqual(len(sent), 2)
-        self.assertIn("WON", sent[1])
-
-    def test_dry_run_leaves_pick_unposted(self):
-        db = bot.connect(":memory:")
-        games = history() + [fixture(99, 1, 2, status="NS", ts=5000)]
-        bot.sync_fixtures(db, get=lambda *a, **k: {"response": games})
-        bot.make_picks(db, {99: {"Over 1.5": 1.25}}, now=2000)
-        bot.post_picks(db, 2000, lambda text: False)
-        self.assertEqual(db.execute("SELECT posted FROM picks").fetchone(), (0,))
-
     def upcoming(self):
-        db = bot.connect(":memory:")
-        games = history() + [fixture(99, 1, 2, status="NS", ts=5000)]
-        bot.sync_fixtures(db, get=lambda *a, **k: {"response": games})
-        bot.make_picks(db, {99: {"Over 1.5": 1.25}}, now=2000)
+        db = load(history() + [fixture(99, 1, 2, status="TIMED", ts=KICKOFF)])
+        bot.make_picks(db, {99: {"Over 1.5": 1.25}}, now=NOW)
         return db
 
     def stored_odds(self, db):
         return [odds for (odds,) in db.execute("SELECT odds FROM picks")]
 
+    def test_pick_then_result_posted_once(self):
+        db = self.upcoming()
+        sent = []
+        sender = lambda text: sent.append(text) or True
+        bot.post_picks(db, NOW, sender)
+        bot.post_picks(db, NOW, sender)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Over 1.5 goals", sent[0])
+
+        done = history() + [fixture(99, 1, 2, (2, 1), ts=KICKOFF)]
+        bot.sync_fixtures(db, get=lambda *a, **k: {"matches": done})
+        bot.post_results(db, sender)
+        bot.post_results(db, sender)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("WON", sent[1])
+
+    def test_postponed_match_is_void(self):
+        db = self.upcoming()
+        sent = []
+        sender = lambda text: sent.append(text) or True
+        bot.post_picks(db, NOW, sender)
+        off = [fixture(99, 1, 2, status="POSTPONED", ts=KICKOFF)]
+        bot.sync_fixtures(db, get=lambda *a, **k: {"matches": off})
+        bot.post_results(db, sender)
+        self.assertIn("VOID", sent[1])
+
+    def test_shown_percentage_never_rounds_into_the_next_level(self):
+        db = self.upcoming()
+        db.execute("UPDATE picks SET prob=0.848")
+        sent = []
+        bot.post_picks(db, NOW, lambda text: sent.append(text) or True)
+        self.assertIn("Strong (84% estimated)", sent[0])
+
+    def test_dry_run_leaves_pick_unposted(self):
+        db = self.upcoming()
+        bot.post_picks(db, NOW, lambda text: False)
+        self.assertEqual(db.execute("SELECT posted FROM picks").fetchone(), (0,))
+
     def test_unposted_pick_takes_new_odds(self):
         db = self.upcoming()
-        bot.make_picks(db, {99: {"Over 1.5": 1.22}}, now=2000)
+        bot.make_picks(db, {99: {"Over 1.5": 1.22}}, now=NOW)
         self.assertEqual(self.stored_odds(db), [1.22])
 
     def test_unposted_pick_dropped_when_it_no_longer_passes(self):
         db = self.upcoming()
-        bot.make_picks(db, {99: {"Over 1.5": 1.01}}, now=2000)
+        bot.make_picks(db, {99: {"Over 1.5": 1.01}}, now=NOW)
         self.assertEqual(self.stored_odds(db), [])
 
     def test_unposted_pick_dropped_when_odds_disappear(self):
         db = self.upcoming()
-        bot.make_picks(db, {}, now=2000)
+        bot.make_picks(db, {}, now=NOW)
         self.assertEqual(self.stored_odds(db), [])
 
     def test_posted_pick_keeps_its_odds(self):
         db = self.upcoming()
-        bot.post_picks(db, 2000, lambda text: True)
-        bot.make_picks(db, {99: {"Over 1.5": 1.22}}, now=2000)
+        bot.post_picks(db, NOW, lambda text: True)
+        bot.make_picks(db, {99: {"Over 1.5": 1.22}}, now=NOW)
         self.assertEqual(self.stored_odds(db), [1.25])
 
-    def test_either_team_to_win_is_never_picked(self):
-        bms = [{"bets": [{"name": "Double Chance",
-                          "values": [{"value": "Home/Away", "odd": "1.30"}]}]}]
-        self.assertEqual(bot.parse_odds(bms), {})
 
-    def test_parse_odds(self):
-        bms = [{"bets": [
-            {"name": "Goals Over/Under", "values": [{"value": "Over 1.5", "odd": "1.30"}]},
-            {"name": "Double Chance", "values": [{"value": "Home/Draw", "odd": "1.20"}]},
-        ]}]
-        self.assertEqual(bot.parse_odds(bms), {"Over 1.5": 1.3, "1X": 1.2})
+class OddsTests(unittest.TestCase):
+    def parse(self, *markets):
+        data = {"home_team": "Arsenal", "away_team": "Chelsea",
+                "bookmakers": [{"markets": [
+                    {"key": key, "outcomes": outcomes} for key, outcomes in markets]}]}
+        return bot.parse_odds(data)
+
+    def test_over_one_and_a_half_only(self):
+        self.assertEqual(self.parse(("alternate_totals", [
+            outcome("Over", 1.30, 1.5), outcome("Under", 3.4, 1.5),
+            outcome("Over", 1.9, 2.5)])), {"Over 1.5": 1.30})
+
+    def test_double_chance_and_never_either_team(self):
+        self.assertEqual(self.parse(("double_chance", [
+            outcome("Arsenal or Draw", 1.2), outcome("Draw or Chelsea", 2.1),
+            outcome("Arsenal or Chelsea", 1.3)])), {"1X": 1.2, "X2": 2.1})
+
+    def test_names_match_across_providers(self):
+        db = load([
+            fixture(1, 10, 11, status="TIMED", ts=KICKOFF,
+                    names=("Manchester United FC", "FC Internazionale Milano")),
+            fixture(2, 12, 13, status="TIMED", ts=KICKOFF,
+                    names=("Manchester City FC", "Club Atlético de Madrid")),
+        ])
+        find = lambda e: bot.find_fixture(db, "PL", e, NOW)
+        self.assertEqual(find(event("a", "Manchester United", "Inter Milan")), 1)
+        self.assertEqual(find(event("b", "Manchester City", "Atletico Madrid")), 2)
+        self.assertIsNone(find(event("c", "Manchester City", "Inter Milan")))
+        self.assertIsNone(find(event("d", "Manchester United", "Inter Milan",
+                                     ts=KICKOFF + 86400)))
+
+    def test_odds_are_only_requested_for_known_matches(self):
+        db = load([fixture(1, 10, 11, status="TIMED", ts=KICKOFF,
+                           names=("Arsenal FC", "Chelsea FC"))])
+        asked = []
+
+        def get(path, **params):
+            asked.append(path)
+            if path.endswith("/events"):
+                return [event("known", "Arsenal", "Chelsea"),
+                        event("other", "Leeds", "Everton")]
+            return {"home_team": "Arsenal", "away_team": "Chelsea", "bookmakers": [
+                {"markets": [{"key": "double_chance",
+                              "outcomes": [outcome("Arsenal or Draw", 1.2)]}]}]}
+
+        self.assertEqual(bot.fetch_odds(db, "2027-01-15", NOW, get), {1: {"1X": 1.2}})
+        self.assertEqual(asked, ["sports/soccer_epl/events",
+                                 "sports/soccer_epl/events/known/odds"])
 
 
 if __name__ == "__main__":

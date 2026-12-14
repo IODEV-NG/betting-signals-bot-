@@ -2,16 +2,21 @@
 
 Usage: python backtest.py
 
+Past seasons come from API-Football (its free plan covers 2022-2024) and are
+kept in history.db, so API_FOOTBALL_KEY is only needed for the first run.
 Each match is predicted from earlier results in the same league and season only.
 There are no past odds, so the odds filters are not applied and this says
 nothing about profit.
 """
 import os
+import time
+from urllib.parse import urlencode
 
 import bot
 import model
 
 SEASONS = (2022, 2023, 2024)
+LEAGUES = (39, 140, 135)  # Premier League, La Liga, Serie A
 MATCH_LENGTH = 3 * 3600  # a result is only known once the match has finished
 
 
@@ -53,12 +58,34 @@ def summarise(rows):
     return table, base
 
 
-def load_matches(db, get=bot.api_get):
+def api_football_get(path, **params):
+    data = bot.get_json(
+        f"https://v3.football.api-sports.io/{path}?{urlencode(params)}",
+        {"x-apisports-key": os.environ["API_FOOTBALL_KEY"]})
+    time.sleep(float(os.environ.get("API_DELAY", "7")))
+    if data.get("errors"):  # the API reports errors with HTTP 200
+        raise RuntimeError(f"API-Football: {data['errors']}")
+    return data
+
+
+def fetch_season(db, year, get=api_football_get):
+    for league in LEAGUES:
+        for f in get("fixtures", league=league, season=year)["response"]:
+            fx, teams, score = f["fixture"], f["teams"], f["score"]["fulltime"]
+            db.execute(
+                "INSERT OR REPLACE INTO fixtures VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (fx["id"], league, year, fx["timestamp"], fx["status"]["short"],
+                 teams["home"]["id"], teams["away"]["id"],
+                 teams["home"]["name"], teams["away"]["name"],
+                 score["home"], score["away"]))
+    db.commit()
+
+
+def load_matches(db, get=api_football_get):
     """Past seasons are fetched once and kept in the database."""
     for year in SEASONS:
-        os.environ["SEASON"] = str(year)
         if not db.execute("SELECT 1 FROM fixtures WHERE season=?", (year,)).fetchone():
-            bot.sync_fixtures(db, get)
+            fetch_season(db, year, get)
     return db.execute(
         "SELECT league, season, kickoff, home_id, away_id, home_goals, away_goals "
         "FROM fixtures WHERE status IN ('FT','AET','PEN') "
