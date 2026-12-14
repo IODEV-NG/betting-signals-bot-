@@ -1,6 +1,10 @@
 """Offline tests with made-up data: python -m unittest"""
+import io
 import os
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+from urllib.error import URLError
 
 import bot
 import model
@@ -149,6 +153,29 @@ class PipelineTests(unittest.TestCase):
         bot.post_picks(db, NOW, lambda text: True)
         bot.make_picks(db, {99: {"Over 1.5": 1.22}}, now=NOW)
         self.assertEqual(self.stored_odds(db), [1.25])
+
+
+class SendTests(unittest.TestCase):
+    def send(self, *outcomes):
+        """Run bot.send against a stand-in Telegram; returns (sent?, attempts)."""
+        env = {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "c"}
+        with mock.patch.dict(os.environ, env), mock.patch("bot.time.sleep"), \
+                mock.patch("bot.urlopen", side_effect=outcomes) as urlopen, \
+                redirect_stdout(io.StringIO()):
+            return bot.send("hello"), urlopen.call_count
+
+    def ok(self):
+        return io.BytesIO(b'{"ok": true}')
+
+    def test_retries_when_the_connection_drops(self):
+        self.assertEqual(self.send(URLError("reset"), self.ok()), (True, 2))
+
+    def test_gives_up_after_three_attempts_without_crashing(self):
+        self.assertEqual(self.send(*[URLError("reset")] * 3), (False, 3))
+
+    def test_no_retry_when_the_message_may_have_arrived(self):
+        # a timeout while waiting for the reply: retrying could post it twice
+        self.assertEqual(self.send(TimeoutError(), self.ok()), (False, 1))
 
 
 class OddsTests(unittest.TestCase):

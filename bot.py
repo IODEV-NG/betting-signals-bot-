@@ -11,7 +11,7 @@ import sys
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -235,18 +235,31 @@ def make_picks(db, odds, now):
 
 
 def send(text):
-    """Returns True only if the message really went to Telegram."""
+    """Returns True only if Telegram confirmed it received the message."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TELEGRAM_CHAT_ID")
     if not (token and chat):
         print("[dry run]\n" + text + "\n")
         return False
     body = urlencode({"chat_id": chat, "text": text}).encode()
-    with urlopen(f"https://api.telegram.org/bot{token}/sendMessage",
-                 data=body, timeout=30) as resp:
-        if not json.load(resp).get("ok"):
-            raise RuntimeError("Telegram rejected the message")
-    return True
+    for attempt in (1, 2, 3):
+        try:
+            with urlopen(f"https://api.telegram.org/bot{token}/sendMessage",
+                         data=body, timeout=30) as resp:
+                if not json.load(resp).get("ok"):
+                    raise RuntimeError("Telegram rejected the message")
+            return True
+        except HTTPError:
+            raise  # a wrong token or chat id: trying again will not help
+        except URLError as error:  # failed while connecting or sending
+            reason = error.reason
+            if attempt < 3:
+                time.sleep(5 * attempt)
+        except OSError as error:  # no reply: it may have arrived, so do not resend
+            reason = error
+            break
+    print(f"Could not send to Telegram ({reason}). Run the command again later.")
+    return False
 
 
 def post_picks(db, now, sender=send):
